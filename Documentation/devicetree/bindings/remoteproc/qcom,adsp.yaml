@@ -103,6 +103,7 @@ allOf:
               - qcom,msm8998-adsp-pas
               - qcom,sdm660-adsp-pas
               - qcom,sdm660-cdsp-pas
+              - qcom,sdm670-cdsp-pas
     then:
       properties:
         power-domains:
