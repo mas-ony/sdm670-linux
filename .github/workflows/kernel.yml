@@ -1,0 +1,29 @@
+name: Kernel
+# Builds like postmarketOS's linux-postmarketos-qcom-sdm670 7.3.7-r2, see pmos/build.sh:
+# the camera driver alone (minutes) and the whole kernel (hours), results kept as artifacts.
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [camera, kernel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: Room on the disk
+        if: matrix.what == 'kernel'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h /
+      - name: Build in Alpine, as postmarketOS does
+        run: |
+          rm -rf .git
+          docker run --rm -v "$PWD:/src" -w /src alpine:edge sh pmos/build.sh ${{ matrix.what }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.what }}-${{ github.run_number }}
+          path: out/
