@@ -12,6 +12,7 @@
 
 #include <linux/clk.h>
 #include <linux/spinlock_types.h>
+#include <linux/workqueue.h>
 #include <media/media-entity.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
@@ -77,6 +78,8 @@ struct vfe_output {
 	};
 	enum vfe_output_state state;
 	unsigned int sequence;
+	bool written;		/* vfe-17x: a frame was written since the start or the last recovery */
+	u8 idle_sofs;		/* vfe-17x: frames started since the last one written */
 
 	int wait_reg_update;
 	struct completion sof;
@@ -169,6 +172,9 @@ struct vfe_device {
 	struct camss_video_ops video_ops;
 	struct device *genpd;
 	struct device_link *genpd_link;
+	struct work_struct recover_work;	/* vfe-17x: reset and restart a stopped write master */
+	bool recover_blocked;		/* vfe-17x: a stream is stopping */
+	u32 recover_status1;
 };
 
 struct camss_subdev_resources;

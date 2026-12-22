@@ -71,6 +71,9 @@
 #define		STATUS_1_VIOLATION			BIT(7)
 #define		STATUS_1_BUS_BDG_HALT_ACK		BIT(8)
 #define		STATUS_1_RDI_SOF(n)			BIT((n) + 27)
+/* errors Qualcomm's driver treats as fatal; bit 2 comes when RDI0's write master stops */
+#define		STATUS_1_RDI_ERRORS			GENMASK(5, 2)
+#define VFE_RECOVER_IDLE_SOFS		4
 
 #define VFE_VIOLATION_STATUS			(0x07c)
 
@@ -325,6 +328,92 @@ static void vfe_violation_read(struct vfe_device *vfe)
  *
  * Return IRQ_HANDLED on success
  */
+/*
+ * On SDM670 the write master of an RDI sometimes stops for good at the end of a
+ * frame, with IRQ_STATUS_1 bit 2 (a 4032x3024 RAW10 stream, a few times a
+ * minute). Qualcomm's driver treats any such error as fatal and resets the
+ * hardware. Do the same: stop the write masters and reset the VFE as stream off
+ * does, then start them again with the buffers they already had, as stream on
+ * does. User space only misses a few frames.
+ */
+static void vfe_recover(struct work_struct *work)
+{
+	struct vfe_device *vfe = container_of(work, struct vfe_device, recover_work);
+	unsigned long flags;
+	unsigned int i, j;
+	bool any = false;
+	int ret;
+
+	mutex_lock(&vfe->stream_lock);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	for (i = VFE_LINE_RDI0; i < vfe->res->line_num && !vfe->recover_blocked; i++) {
+		struct vfe_output *output = &vfe->line[i].output;
+
+		if (output->state != VFE_OUTPUT_ON)
+			continue;
+		vfe_wm_stop(vfe, output->wm_idx[0]);
+		any = true;
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	if (!any)
+		goto out;
+
+	ret = vfe_reset(vfe);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (!vfe->recover_blocked)
+		vfe_enable_irq_common(vfe);
+	for (i = VFE_LINE_RDI0; i < vfe->res->line_num && !vfe->recover_blocked; i++) {
+		struct vfe_line *line = &vfe->line[i];
+		struct vfe_output *output = &line->output;
+
+		if (output->state != VFE_OUTPUT_ON)
+			continue;
+		vfe_wm_start(vfe, output->wm_idx[0], line);
+		for (j = 0; j < output->gen2.active_num; j++) {
+			vfe_wm_update(vfe, output->wm_idx[0], output->buf[j]->addr[0], line);
+			vfe_reg_update(vfe, line->id);
+		}
+		output->written = true;	/* count from here, so a failed restart is retried */
+		output->idle_sofs = 0;
+		dev_warn_ratelimited(vfe->camss->dev,
+				     "VFE%u line%u: write master stopped (IRQ_STATUS_1 0x%08x), VFE reset (%d) and restarted at frame %u\n",
+				     vfe->id, i, vfe->recover_status1, ret, output->sequence);
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+out:
+	mutex_unlock(&vfe->stream_lock);
+}
+
+/* From the interrupt handler: recover on an error, or when frames stop being written */
+static void vfe_recover_check(struct vfe_device *vfe, u32 status0, u32 status1, u32 bus1)
+{
+	bool stuck = false;
+	unsigned int i;
+
+	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
+		struct vfe_output *output = &vfe->line[i].output;
+
+		if (output->state != VFE_OUTPUT_ON)
+			continue;
+		if (status1 & STATUS_1_RDI_ERRORS) {
+			stuck = true;
+		} else if (bus1 & STATUS1_WM_CLIENT_BUF_DONE(output->wm_idx[0])) {
+			output->written = true;
+			output->idle_sofs = 0;
+		} else if ((status0 & STATUS_1_RDI_SOF(i)) && output->written &&
+			   output->gen2.active_num &&
+			   ++output->idle_sofs >= VFE_RECOVER_IDLE_SOFS) {
+			stuck = true;
+		}
+	}
+	if (stuck && !vfe->recover_blocked) {
+		vfe->recover_status1 = status1;
+		schedule_work(&vfe->recover_work);
+	}
+}
+
 static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
@@ -347,6 +436,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 	writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
 	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
+
+	vfe_recover_check(vfe, status0, status1, vfe_bus_status[1]);
 
 	if (status0 & STATUS_0_RESET_ACK)
 		vfe->isr_ops.reset_ack(vfe);
@@ -392,6 +483,9 @@ static int vfe_enable(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	int ret;
+
+	line->output.written = false;
+	line->output.idle_sofs = 0;
 
 	mutex_lock(&vfe->stream_lock);
 
@@ -529,8 +623,30 @@ static const struct camss_video_ops vfe_video_ops_170 = {
 	.flush_buffers = vfe_flush_buffers,
 };
 
+/* Stream off: no recovery while it runs, and one that already started ends first */
+static int vfe_disable_17x(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	vfe->recover_blocked = true;
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	flush_work(&vfe->recover_work);
+
+	ret = vfe_disable(line);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	vfe->recover_blocked = false;
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	return ret;
+}
+
 static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
 {
+	INIT_WORK(&vfe->recover_work, vfe_recover);
 	vfe->isr_ops = vfe_isr_ops_170;
 	vfe->video_ops = vfe_video_ops_170;
 }
@@ -545,7 +661,7 @@ const struct vfe_hw_ops vfe_ops_170 = {
 	.reg_update_clear = vfe_reg_update_clear,
 	.reg_update = vfe_reg_update,
 	.subdev_init = vfe_subdev_init,
-	.vfe_disable = vfe_disable,
+	.vfe_disable = vfe_disable_17x,
 	.vfe_enable = vfe_enable,
 	.vfe_halt = vfe_halt,
 	.violation_read = vfe_violation_read,
