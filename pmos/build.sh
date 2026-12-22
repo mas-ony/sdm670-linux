@@ -8,8 +8,8 @@
 set -eu
 what=${1:-kernel}
 make="make ARCH=arm64 LLVM=1 -j$(nproc)"
-apk add --no-cache -q bison clang diffutils elfutils-dev findutils flex kmod linux-headers lld \
-	llvm make openssl-dev pahole perl python3 rust rust-bindgen rust-src rustfmt zstd
+apk add --no-cache -q bc bison clang diffutils elfutils-dev findutils flex gzip kmod linux-headers lld \
+	llvm make openssl openssl-dev pahole perl python3 rust rust-bindgen rust-src rustfmt zstd
 clang --version | head -n 1
 cp pmos/config-postmarketos-qcom-sdm670.aarch64 .config
 $make olddefconfig
