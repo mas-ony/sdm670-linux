@@ -1327,12 +1327,18 @@ static int vdec_stop_output(struct venus_inst *inst)
 	case VENUS_DEC_STATE_DRAIN:
 	case VENUS_DEC_STATE_STOPPED:
 	case VENUS_DEC_STATE_DRC:
-		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
 		inst->codec_state = VENUS_DEC_STATE_SEEK;
-		break;
+		fallthrough;
 	case VENUS_DEC_STATE_INIT:
 	case VENUS_DEC_STATE_CAPTURE_SETUP:
+		inst->streamon_out = 0;
+		/*
+		 * A resolution change can come before the answer to the flush,
+		 * and vdec_event_change() needs the lock.
+		 */
+		mutex_unlock(&inst->lock);
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		mutex_lock(&inst->lock);
 		break;
 	default:
 		break;
