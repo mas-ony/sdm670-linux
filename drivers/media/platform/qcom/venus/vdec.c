@@ -1434,7 +1434,16 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 		return;
 	}
 
-	venus_helper_vb2_buf_queue(vb);
+	/*
+	 * CAPTURE is streamed on before OUTPUT after a seek: vdec_start_output()
+	 * sends all queued buffers. Sent here as well, the firmware gets them
+	 * twice and crashes.
+	 */
+	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
+	    inst->codec_state == VENUS_DEC_STATE_SEEK && !inst->streamon_cap)
+		v4l2_m2m_buf_queue(inst->m2m_ctx, vbuf);
+	else
+		venus_helper_vb2_buf_queue(vb);
 	mutex_unlock(&inst->lock);
 }
 
