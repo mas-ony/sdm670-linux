@@ -184,6 +184,34 @@ find_format_by_index(struct venus_inst *inst, unsigned int index, u32 type)
 	return &fmt[i];
 }
 
+/*
+ * The firmware wants NV12 buffers padded to a whole page. Applications compute
+ * the size from the stride and the height, and GStreamer hangs in a seek when
+ * its buffers have another size (854x480). So only the firmware gets to know the
+ * padding, see vdec_buf_init(). The memory is a whole number of pages anyway.
+ */
+static u32 vdec_capture_size(u32 pixfmt, u32 width, u32 height)
+{
+	if (pixfmt == V4L2_PIX_FMT_NV12)
+		return ALIGN(width, 128) * ALIGN(height, 32) * 3 / 2;
+
+	return venus_helper_get_framesz(pixfmt, width, height);
+}
+
+/* The size that venus_helper_vb2_buf_prepare() asks for */
+static u32 vdec_set_opb_size(struct venus_inst *inst)
+{
+	u32 size = vdec_capture_size(inst->fmt_cap->pixfmt, inst->width,
+				     inst->height);
+
+	if (inst->opb_buftype == HFI_BUFFER_OUTPUT2)
+		inst->output2_buf_size = size;
+	else
+		inst->output_buf_size = size;
+
+	return size;
+}
+
 static const struct venus_format *
 vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 {
@@ -221,8 +249,8 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	pixmp->num_planes = fmt->num_planes;
 	pixmp->flags = 0;
 
-	szimage = venus_helper_get_framesz(pixmp->pixelformat, pixmp->width,
-					   pixmp->height);
+	szimage = vdec_capture_size(pixmp->pixelformat, pixmp->width,
+				    pixmp->height);
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		unsigned int stride = pixmp->width;
@@ -386,7 +414,7 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
 		inst->output2_buf_size =
-			venus_helper_get_framesz(pixfmt_cap, orig_pixmp.width, orig_pixmp.height);
+			vdec_capture_size(pixfmt_cap, orig_pixmp.width, orig_pixmp.height);
 	}
 
 	return 0;
@@ -889,6 +917,8 @@ static int vdec_output_conf(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	vdec_set_opb_size(inst);
+
 	return 0;
 }
 
@@ -1008,13 +1038,7 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		*num_planes = inst->fmt_cap->num_planes;
-		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
-						    inst->width,
-						    inst->height);
-		if (inst->opb_buftype == HFI_BUFFER_OUTPUT2)
-			inst->output2_buf_size = sizes[0];
-		else
-			inst->output_buf_size = sizes[0];
+		sizes[0] = vdec_set_opb_size(inst);
 		*num_buffers = max(*num_buffers, out_num);
 		inst->num_output_bufs = *num_buffers;
 
@@ -1416,10 +1440,15 @@ static void vdec_session_release(struct venus_inst *inst)
 static int vdec_buf_init(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+	struct venus_buffer *buf = to_venus_buffer(to_vb2_v4l2_buffer(vb));
+	int ret;
 
 	inst->buf_count++;
 
-	return venus_helper_vb2_buf_init(vb);
+	ret = venus_helper_vb2_buf_init(vb);
+	buf->size = ALIGN(buf->size, SZ_4K);
+
+	return ret;
 }
 
 static void vdec_buf_cleanup(struct vb2_buffer *vb)
