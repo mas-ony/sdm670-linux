@@ -1100,6 +1100,9 @@ reconfigure:
 
 	inst->next_buf_last = false;
 
+	/* a seek during a resolution change leaves the old ones behind */
+	venus_helper_free_dpb_bufs(inst);
+
 	ret = venus_helper_alloc_dpb_bufs(inst);
 	if (ret)
 		goto err;
@@ -1143,25 +1146,24 @@ static int vdec_start_output(struct venus_inst *inst)
 		if (ret)
 			return ret;
 
-		if (inst->next_buf_last) {
+		inst->streamon_out = 1;
+
+		/* CAPTURE was not restarted after a resolution change yet */
+		if (inst->reconfig && inst->streamon_cap) {
 			inst->codec_state = VENUS_DEC_STATE_DRC;
-		} else {
-			inst->codec_state = VENUS_DEC_STATE_DECODING;
-
-			/* Send the capture buffers queued during the seek */
-			if (vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx))) {
-				ret = venus_helper_queue_dpb_bufs(inst);
-				if (ret)
-					return ret;
-
-				ret = venus_helper_process_initial_cap_bufs(inst);
-				if (ret)
-					return ret;
-
-				inst->streamon_cap = 1;
-			}
+			return 0;
 		}
-		goto done;
+
+		inst->codec_state = VENUS_DEC_STATE_DECODING;
+
+		/*
+		 * Send the capture buffers queued during the seek. If CAPTURE is
+		 * not streaming yet, its stream on does it.
+		 */
+		if (vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx)))
+			return vdec_start_capture(inst);
+
+		return 0;
 	}
 
 	if (inst->codec_state == VENUS_DEC_STATE_INIT ||
