@@ -1019,8 +1019,10 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		inst->num_output_bufs = *num_buffers;
 
 		mutex_lock(&inst->lock);
-		if (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP)
+		if (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP ||
+		    inst->codec_state == VENUS_DEC_STATE_DRC)
 			inst->codec_state = VENUS_DEC_STATE_STOPPED;
+		inst->cap_stale = false;
 		mutex_unlock(&inst->lock);
 		break;
 	default:
@@ -1137,8 +1139,23 @@ err:
 	return ret;
 }
 
+/* An empty capture buffer that ends the pictures of the old resolution */
+static void vdec_buf_last(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+{
+	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
+
+	vbuf->flags |= V4L2_BUF_FLAG_LAST;
+	vbuf->sequence = inst->sequence_cap++;
+	vbuf->field = V4L2_FIELD_NONE;
+	vb2_set_plane_payload(&vbuf->vb2_buf, 0, 0);
+	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+	v4l2_event_queue_fh(&inst->fh, &eos);
+	inst->next_buf_last = false;
+}
+
 static int vdec_start_output(struct venus_inst *inst)
 {
+	struct vb2_v4l2_buffer *vbuf = NULL;
 	int ret;
 
 	if (inst->codec_state == VENUS_DEC_STATE_SEEK) {
@@ -1148,9 +1165,17 @@ static int vdec_start_output(struct venus_inst *inst)
 
 		inst->streamon_out = 1;
 
-		/* CAPTURE was not restarted after a resolution change yet */
-		if (inst->reconfig && inst->streamon_cap) {
+		/*
+		 * The capture buffers are from before a resolution change. If all
+		 * of them are queued already, vdec_vb2_buf_queue() gets no other
+		 * one to mark as the last, so do it here.
+		 */
+		if (inst->cap_stale) {
 			inst->codec_state = VENUS_DEC_STATE_DRC;
+			if (inst->next_buf_last)
+				vbuf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx);
+			if (vbuf)
+				vdec_buf_last(inst, vbuf);
 			return 0;
 		}
 
@@ -1276,6 +1301,9 @@ static int vdec_stop_capture(struct venus_inst *inst)
 		inst->drain_active = false;
 		fallthrough;
 	case VENUS_DEC_STATE_SEEK:
+		/* the application may not have seen the LAST buffer */
+		if (inst->cap_stale)
+			inst->next_buf_last = true;
 		vdec_cancel_dst_buffers(inst);
 		break;
 	case VENUS_DEC_STATE_DRC:
@@ -1409,7 +1437,6 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
 
 	vdec_pm_get_put(inst);
 
@@ -1417,13 +1444,7 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 
 	if (inst->next_buf_last && V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
 	    inst->codec_state == VENUS_DEC_STATE_DRC) {
-		vbuf->flags |= V4L2_BUF_FLAG_LAST;
-		vbuf->sequence = inst->sequence_cap++;
-		vbuf->field = V4L2_FIELD_NONE;
-		vb2_set_plane_payload(vb, 0, 0);
-		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
-		v4l2_event_queue_fh(&inst->fh, &eos);
-		inst->next_buf_last = false;
+		vdec_buf_last(inst, vbuf);
 		mutex_unlock(&inst->lock);
 		return;
 	}
@@ -1605,6 +1626,7 @@ static void vdec_event_change(struct venus_inst *inst,
 
 	inst->next_buf_last = true;
 	inst->reconfig = true;
+	inst->cap_stale = true;
 	v4l2_event_queue_fh(&inst->fh, &ev);
 	wake_up(&inst->reconf_wait);
 

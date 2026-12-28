@@ -465,6 +465,7 @@ enum venus_inst_modes {
  * @dpb_ids:	DPB buffer ID's
  * @eos_va:	kernel cookie of the buffer used to signal decoder EOS
  * @eos_da:	device address of the buffer used to signal decoder EOS
+ * @cap_stale:	the capture buffers are from before a resolution change
  */
 struct venus_inst {
 	struct list_head list;
@@ -538,6 +539,7 @@ struct venus_inst {
 	struct ida dpb_ids;
 	void *eos_va;
 	dma_addr_t eos_da;
+	bool cap_stale;
 };
 
 #define IS_V1(core)	((core)->res->hfi_version == HFI_VERSION_1XX)
