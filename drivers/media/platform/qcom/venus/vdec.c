@@ -1136,8 +1136,6 @@ err:
 
 static int vdec_start_output(struct venus_inst *inst)
 {
-	struct vb2_queue *dst_vq;
-	bool cap_waiting;
 	int ret;
 
 	if (inst->codec_state == VENUS_DEC_STATE_SEEK) {
@@ -1150,21 +1148,12 @@ static int vdec_start_output(struct venus_inst *inst)
 		} else {
 			inst->codec_state = VENUS_DEC_STATE_DECODING;
 
-			/*
-			 * If CAPTURE was streamed on first, vdec_start_capture()
-			 * returned early because OUTPUT was not streaming, so
-			 * start the capture side from here.
-			 */
-			dst_vq = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
-			cap_waiting = !inst->streamon_cap && vb2_is_streaming(dst_vq);
-
-			if (inst->streamon_cap || cap_waiting) {
+			/* Send the capture buffers queued during the seek */
+			if (vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx))) {
 				ret = venus_helper_queue_dpb_bufs(inst);
 				if (ret)
 					return ret;
-			}
 
-			if (cap_waiting) {
 				ret = venus_helper_process_initial_cap_bufs(inst);
 				if (ret)
 					return ret;
@@ -1438,12 +1427,12 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 	}
 
 	/*
-	 * CAPTURE is streamed on before OUTPUT after a seek: vdec_start_output()
-	 * sends all queued buffers. Sent here as well, the firmware gets them
+	 * After a seek all queued capture buffers are sent at once, when both
+	 * queues are streaming again. Sent here as well, the firmware gets them
 	 * twice and crashes.
 	 */
 	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
-	    inst->codec_state == VENUS_DEC_STATE_SEEK && !inst->streamon_cap)
+	    inst->codec_state == VENUS_DEC_STATE_SEEK)
 		v4l2_m2m_buf_queue(inst->m2m_ctx, vbuf);
 	else
 		venus_helper_vb2_buf_queue(vb);
