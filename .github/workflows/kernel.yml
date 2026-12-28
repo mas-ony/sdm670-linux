@@ -1,6 +1,6 @@
 name: Kernel
 # Builds like postmarketOS's linux-postmarketos-qcom-sdm670 7.3.7-r2, see pmos/build.sh:
-# the camera driver alone (minutes) and the whole kernel (hours), results kept as artifacts.
+# the camera or the video driver alone (minutes) and the whole kernel (hours), results kept as artifacts.
 on:
   push:
   workflow_dispatch:
@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [camera, kernel]
+        what: [camera, video, kernel]
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     steps:
