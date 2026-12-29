@@ -8,6 +8,12 @@
 #   sh pmos/build.sh kernel   everything, like postmarketOS
 set -eu
 what=${1:-kernel}
+# This branch has the original project's changes after its version 7.3.7, up to 2c4b0d077961. They
+# change the camera's inner workings but not the version name, so a phone with postmarketOS's kernel
+# would load a driver from here and could crash. With a name of its own it refuses it.
+# Drivers for postmarketOS's 7.3.7-r2: branch venus-fixes.
+export LOCALVERSION=-2c4b0d0
+name=7.3.7-sdm670$LOCALVERSION
 make="make ARCH=arm64 LLVM=1 -j$(nproc)"
 apk add --no-cache -q bc bison clang diffutils elfutils-dev findutils flex gzip kmod linux-headers lld \
 	llvm make openssl openssl-dev pahole perl python3 rust rust-bindgen rust-src rustfmt zstd
@@ -17,7 +23,7 @@ $make olddefconfig
 echo "Settings this toolchain changed:"
 python3 scripts/diffconfig pmos/config-postmarketos-qcom-sdm670.aarch64 .config
 release=$($make -s kernelrelease)
-[ "$release" = 7.3.7-sdm670 ] || { echo "The version name is $release, not 7.3.7-sdm670."; exit 1; }
+[ "$release" = "$name" ] || { echo "The version name is $release, not $name."; exit 1; }
 mkdir -p out
 case $what in
 	camera) drivers=camss/qcom-camss ;;
@@ -39,7 +45,7 @@ for driver in $drivers; do
 	llvm-objcopy --remove-section=.BTF drivers/media/platform/qcom/$driver.ko $ko
 	magic=$(modinfo -F vermagic $ko)
 	echo "$ko made for: $magic"
-	case "$magic" in "7.3.7-sdm670 "*) ;; *) echo "That is not the phone's kernel."; exit 1 ;; esac
+	case "$magic" in "$name "*) ;; *) echo "That is not this kernel, $name."; exit 1 ;; esac
 done
 cp .config out/config
 cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
