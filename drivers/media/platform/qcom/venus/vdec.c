@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
@@ -1265,6 +1266,30 @@ done:
 	return ret;
 }
 
+/*
+ * sdm670 runs with the data of sdm845, but refuses its second video core, where
+ * a second session would go.
+ * shortcut: the encoder can still ask for that core, give sdm670 its own data
+ * (one core) in core.c when venus-core is replaced as well.
+ */
+static int vdec_use_first_core(struct venus_inst *inst)
+{
+	struct hfi_videocores_usage_type cu = { VIDC_CORE_ID_1 };
+	int ret;
+
+	if (inst->clk_data.core_id != VIDC_CORE_ID_DEFAULT ||
+	    !of_machine_is_compatible("qcom,sdm670"))
+		return 0;
+
+	ret = hfi_session_set_property(inst,
+				       HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE,
+				       &cu);
+	if (!ret)
+		inst->clk_data.core_id = VIDC_CORE_ID_1;
+
+	return ret;
+}
+
 static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
@@ -1278,6 +1303,10 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = vdec_pm_get(inst);
 		if (ret)
 			goto error;
+
+		ret = vdec_use_first_core(inst);
+		if (ret)
+			goto put_power;
 
 		ret = venus_pm_acquire_core(inst);
 		if (ret)
